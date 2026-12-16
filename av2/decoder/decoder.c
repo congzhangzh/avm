@@ -416,6 +416,7 @@ void av2_dec_free_cb_buf(AV2Decoder *pbi) {
   avm_free(pbi->cb_buffer_base);
   pbi->cb_buffer_base = NULL;
   pbi->cb_buffer_alloc_size = 0;
+  av2_zero(pbi->cb_buffer_layout);
 }
 
 void av2_decoder_remove(AV2Decoder *pbi) {

@@ -149,6 +149,24 @@ typedef struct ThreadData {
   WARP_PARAM_BANK warp_param_bank;
 } ThreadData;
 
+// The arrays of a CB_BUFFER for one superblock of the current frame, as byte
+// offsets into an entry of AV2Decoder::cb_buffer_base. CB_BUFFER itself has
+// room for the largest superblock without chroma subsampling; an entry has only
+// the room that the superblock size and the chroma format of the frame need.
+typedef struct CB_BUFFER_LAYOUT {
+  size_t dqcoeff[MAX_MB_PLANE];
+#if CONFIG_INSPECTION
+  size_t dqcoeff_copy[MAX_MB_PLANE];
+  size_t qcoeff[MAX_MB_PLANE];
+  size_t dequant_values[MAX_MB_PLANE];
+#endif  // CONFIG_INSPECTION
+  size_t eob_data[MAX_MB_PLANE];
+  size_t bob_data[MAX_MB_PLANE];
+  size_t color_index_map[2];
+  // Size of an entry.
+  size_t size;
+} CB_BUFFER_LAYOUT;
+
 typedef struct AV2DecRowMTJobInfo {
   int tile_row;
   int tile_col;
@@ -428,13 +446,15 @@ typedef struct AV2Decoder {
   // or (2) depending on 'max_threads'.
   unsigned int row_mt;
 
-  // Coding block buffer for the current frame.
-  // Allocated and used only for multi-threaded decoding with 'row_mt == 0'.
+  // Coding block buffers of all superblocks of the current frame, one entry of
+  // 'cb_buffer_layout.size' bytes per superblock.
+  // Allocated and used only for multi-threaded decoding with 'row_mt == 1'.
   // See also: similar buffer in 'ThreadData' struct.
-  CB_BUFFER *cb_buffer_base;
-  // Allocated size of 'cb_buffer_base'. Currently same as the number of
-  // superblocks in the coded frame.
-  int cb_buffer_alloc_size;
+  uint8_t *cb_buffer_base;
+  // Allocated size of 'cb_buffer_base' in bytes.
+  size_t cb_buffer_alloc_size;
+  // Where the arrays of an entry of 'cb_buffer_base' are.
+  CB_BUFFER_LAYOUT cb_buffer_layout;
 
   int allocated_row_mt_sync_rows;
 

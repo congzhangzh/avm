@@ -4405,16 +4405,26 @@ static AVM_INLINE void get_tile_buffers(
   }
 }
 
-static AVM_INLINE void set_cb_buffer(AV2Decoder *pbi, DecoderCodingBlock *dcb,
-                                     CB_BUFFER *cb_buffer_base,
-                                     const int num_planes, int mi_row,
-                                     int mi_col) {
-  AV2_COMMON *const cm = &pbi->common;
-  int mib_size_log2 = cm->mib_size_log2;
-  int stride = (cm->mi_params.mi_cols >> mib_size_log2) + 1;
-  int offset = (mi_row >> mib_size_log2) * stride + (mi_col >> mib_size_log2);
-  CB_BUFFER *cb_buffer = cb_buffer_base + offset;
+// The number of superblocks that cover 'mi' mode info units.
+static AVM_INLINE int mi_to_sb_ceil(const AV2_COMMON *cm, int mi) {
+  return (mi + cm->mib_size - 1) >> cm->mib_size_log2;
+}
 
+static AVM_INLINE void reset_cb_buffer_offsets(DecoderCodingBlock *dcb,
+                                               const int num_planes) {
+  for (int plane = 0; plane < num_planes; ++plane) {
+    dcb->cb_offset[plane] = 0;
+    dcb->txb_offset[plane] = 0;
+  }
+  dcb->xd.color_index_map_offset[0] = 0;
+  dcb->xd.color_index_map_offset[1] = 0;
+}
+
+// Points 'dcb' to 'cb_buffer', the buffer of a thread for its current
+// superblock.
+static AVM_INLINE void set_cb_buffer(DecoderCodingBlock *dcb,
+                                     CB_BUFFER *cb_buffer,
+                                     const int num_planes) {
   for (int plane = 0; plane < num_planes; ++plane) {
     dcb->dqcoeff_block[plane] = cb_buffer->dqcoeff[plane];
 #if CONFIG_INSPECTION
@@ -4424,14 +4434,42 @@ static AVM_INLINE void set_cb_buffer(AV2Decoder *pbi, DecoderCodingBlock *dcb,
 #endif  // CONFIG_INSPECTION
     dcb->eob_data[plane] = cb_buffer->eob_data[plane];
     dcb->bob_data[plane] = cb_buffer->bob_data[plane];
-    dcb->cb_offset[plane] = 0;
-    dcb->txb_offset[plane] = 0;
   }
-  MACROBLOCKD *const xd = &dcb->xd;
-  xd->plane[0].color_index_map = cb_buffer->color_index_map[0];
-  xd->plane[1].color_index_map = cb_buffer->color_index_map[1];
-  xd->color_index_map_offset[0] = 0;
-  xd->color_index_map_offset[1] = 0;
+  dcb->xd.plane[0].color_index_map = cb_buffer->color_index_map[0];
+  dcb->xd.plane[1].color_index_map = cb_buffer->color_index_map[1];
+  reset_cb_buffer_offsets(dcb, num_planes);
+}
+
+// Points 'dcb' to the entry of the superblock at (mi_row, mi_col) in
+// 'pbi->cb_buffer_base'.
+static AVM_INLINE void set_row_mt_cb_buffer(const AV2Decoder *pbi,
+                                            DecoderCodingBlock *dcb,
+                                            const int num_planes, int mi_row,
+                                            int mi_col) {
+  const AV2_COMMON *const cm = &pbi->common;
+  const CB_BUFFER_LAYOUT *const layout = &pbi->cb_buffer_layout;
+  const int mib_size_log2 = cm->mib_size_log2;
+  const int stride = mi_to_sb_ceil(cm, cm->mi_params.mi_cols);
+  const size_t index =
+      (size_t)(mi_row >> mib_size_log2) * stride + (mi_col >> mib_size_log2);
+  uint8_t *const entry = pbi->cb_buffer_base + index * layout->size;
+  assert((index + 1) * layout->size <= pbi->cb_buffer_alloc_size);
+
+  for (int plane = 0; plane < num_planes; ++plane) {
+    dcb->dqcoeff_block[plane] = (tran_low_t *)(entry + layout->dqcoeff[plane]);
+#if CONFIG_INSPECTION
+    dcb->dqcoeff_block_copy[plane] =
+        (tran_low_t *)(entry + layout->dqcoeff_copy[plane]);
+    dcb->qcoeff_block[plane] = (tran_low_t *)(entry + layout->qcoeff[plane]);
+    dcb->dequant_values[plane] =
+        (tran_low_t *)(entry + layout->dequant_values[plane]);
+#endif  // CONFIG_INSPECTION
+    dcb->eob_data[plane] = (eob_info *)(entry + layout->eob_data[plane]);
+    dcb->bob_data[plane] = (eob_info *)(entry + layout->bob_data[plane]);
+  }
+  dcb->xd.plane[0].color_index_map = entry + layout->color_index_map[0];
+  dcb->xd.plane[1].color_index_map = entry + layout->color_index_map[1];
+  reset_cb_buffer_offsets(dcb, num_planes);
 }
 
 static AVM_INLINE void decoder_alloc_tile_data(AV2Decoder *pbi,
@@ -4586,8 +4624,7 @@ static AVM_INLINE void decode_tile_sb_row(AV2Decoder *pbi, ThreadData *const td,
        mi_col += cm->mib_size, sb_col_in_tile++) {
     av2_reset_is_mi_coded_map(&td->dcb.xd, cm->mib_size);
     td->dcb.xd.sbi = av2_get_sb_info(cm, mi_row, mi_col);
-    set_cb_buffer(pbi, &td->dcb, pbi->cb_buffer_base, num_planes, mi_row,
-                  mi_col);
+    set_row_mt_cb_buffer(pbi, &td->dcb, num_planes, mi_row, mi_col);
 
     sync_read(&tile_data->dec_row_mt_sync, sb_row_in_tile, sb_col_in_tile);
 
@@ -4688,7 +4725,7 @@ static AVM_INLINE void decode_tile(AV2Decoder *pbi, ThreadData *const td,
       av2_reset_is_mi_coded_map(xd, cm->mib_size);
       BruActiveMode sb_active_mode = BRU_ACTIVE_SB;
       av2_set_sb_info(cm, xd, mi_row, mi_col, sb_active_mode);
-      set_cb_buffer(pbi, dcb, &td->cb_buffer_base, num_planes, 0, 0);
+      set_cb_buffer(dcb, &td->cb_buffer_base, num_planes);
       // td->ref_mv_bank is initialized as xd->ref_mv_bank, and used
       // for MV referencing during decoding the tile.
       // xd->ref_mv_bank is updated as decoding goes.
@@ -5169,7 +5206,7 @@ static AVM_INLINE void parse_tile_row_mt(AV2Decoder *pbi, ThreadData *const td,
       av2_reset_is_mi_coded_map(xd, cm->mib_size);
       BruActiveMode sb_active_mode = BRU_ACTIVE_SB;
       av2_set_sb_info(cm, xd, mi_row, mi_col, sb_active_mode);
-      set_cb_buffer(pbi, dcb, pbi->cb_buffer_base, num_planes, mi_row, mi_col);
+      set_row_mt_cb_buffer(pbi, dcb, num_planes, mi_row, mi_col);
       av2_reset_refmv_bank(cm, xd, &tile_info, mi_row, mi_col);
 
       // Bit-stream parsing of the superblock
@@ -5632,17 +5669,68 @@ static const uint8_t *decode_tiles_mt(AV2Decoder *pbi, const uint8_t *data,
   return avm_reader_find_end(&tile_data->bit_reader);
 }
 
+// Takes 'size' bytes at the end of a CB_BUFFER_LAYOUT entry, returns their
+// offset.
+static AVM_INLINE size_t add_cb_buffer_array(CB_BUFFER_LAYOUT *layout,
+                                             size_t size) {
+  const size_t offset = layout->size;
+  layout->size += ALIGN_POWER_OF_TWO(size, 5);
+  return offset;
+}
+
+static AVM_INLINE void get_cb_buffer_layout(const AV2_COMMON *cm,
+                                            CB_BUFFER_LAYOUT *layout) {
+  const int num_planes = av2_num_planes(cm);
+  size_t samples[MAX_MB_PLANE] = { 0 };
+  for (int plane = 0; plane < num_planes; ++plane) {
+#if CONFIG_INSPECTION
+    // ifd_inspect_superblock() copies a fixed size.
+    samples[plane] = MAX_SB_SQUARE;
+#else
+    const int ss_x = plane ? cm->seq_params.subsampling_x : 0;
+    const int ss_y = plane ? cm->seq_params.subsampling_y : 0;
+    samples[plane] = (size_t)(block_size_wide[cm->sb_size] >> ss_x) *
+                     (block_size_high[cm->sb_size] >> ss_y);
+#endif  // CONFIG_INSPECTION
+  }
+
+  av2_zero(*layout);
+  for (int plane = 0; plane < num_planes; ++plane) {
+    const size_t coeff_size = samples[plane] * sizeof(tran_low_t);
+    layout->dqcoeff[plane] = add_cb_buffer_array(layout, coeff_size);
+#if CONFIG_INSPECTION
+    layout->dqcoeff_copy[plane] = add_cb_buffer_array(layout, coeff_size);
+    layout->qcoeff[plane] = add_cb_buffer_array(layout, coeff_size);
+    layout->dequant_values[plane] = add_cb_buffer_array(layout, coeff_size);
+#endif  // CONFIG_INSPECTION
+  }
+  for (int plane = 0; plane < num_planes; ++plane) {
+    const size_t eob_size =
+        samples[plane] / (TX_SIZE_W_MIN * TX_SIZE_H_MIN) * sizeof(eob_info);
+    layout->eob_data[plane] = add_cb_buffer_array(layout, eob_size);
+    layout->bob_data[plane] = add_cb_buffer_array(layout, eob_size);
+  }
+  layout->color_index_map[0] = add_cb_buffer_array(layout, samples[0]);
+  layout->color_index_map[1] = add_cb_buffer_array(layout, samples[1]);
+}
+
 static AVM_INLINE void dec_alloc_cb_buf(AV2Decoder *pbi) {
   AV2_COMMON *const cm = &pbi->common;
-  int size = ((cm->mi_params.mi_rows >> cm->mib_size_log2) + 1) *
-             ((cm->mi_params.mi_cols >> cm->mib_size_log2) + 1);
+  CB_BUFFER_LAYOUT layout;
+  get_cb_buffer_layout(cm, &layout);
+  const size_t size = layout.size * mi_to_sb_ceil(cm, cm->mi_params.mi_rows) *
+                      mi_to_sb_ceil(cm, cm->mi_params.mi_cols);
 
-  if (pbi->cb_buffer_alloc_size < size) {
+  // The coefficients must be 0 before a superblock is parsed, and are 0 again
+  // after its reconstruction. With another layout they are in other places, so
+  // start from a cleared buffer then too.
+  if (pbi->cb_buffer_alloc_size < size ||
+      memcmp(&pbi->cb_buffer_layout, &layout, sizeof(layout))) {
     av2_dec_free_cb_buf(pbi);
-    CHECK_MEM_ERROR(cm, pbi->cb_buffer_base,
-                    avm_memalign(32, sizeof(*pbi->cb_buffer_base) * size));
-    memset(pbi->cb_buffer_base, 0, sizeof(*pbi->cb_buffer_base) * size);
+    CHECK_MEM_ERROR(cm, pbi->cb_buffer_base, avm_memalign(32, size));
+    memset(pbi->cb_buffer_base, 0, size);
     pbi->cb_buffer_alloc_size = size;
+    pbi->cb_buffer_layout = layout;
   }
 }
 
